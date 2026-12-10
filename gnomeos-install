@@ -102,6 +102,20 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def confirm_word(word, prompt):
+    status("INPUT", prompt)
+    while True:
+        response = input("  Confirm: ").strip()
+        response = response.removeprefix("\x1b[200~").removesuffix("\x1b[201~")
+        response = response.strip().casefold()
+        if response == word.casefold():
+            return True
+        if response in ("", "n", "no", "cancel"):
+            status("INFO", "Installation cancelled.")
+            return False
+        status("WARN", f"Enter {word} to proceed, or press Enter to cancel.")
+
+
 def slot_label(name):
     kind = SLOTS[name][0]
     return f"{SLOT_TYPES[kind][0]} {name[-1].upper()}"
@@ -272,6 +286,14 @@ def mount_for_install(part, path, fstype, cleanup):
     return path
 
 
+def mount_automatic_layout(args, root, esp, xboot, work, cleanup):
+    args.target = mount_for_install(root, work / "root", "ext4", cleanup)
+    if args.esp is None:
+        args.esp = mount_for_install(esp, work / "esp", "vfat", cleanup)
+    if xboot and args.xbootldr is None:
+        args.xbootldr = mount_for_install(xboot[0], work / "boot", "vfat", cleanup)
+
+
 def automatic_install(args, work, cleanup):
     for tool in ("sfdisk", "partx", "mkfs.ext4", "blkid"):
         require(shutil.which(tool), f"Missing required command: {tool}")
@@ -282,8 +304,8 @@ def automatic_install(args, work, cleanup):
     require(target_disk.get("type") == "disk" and not target_disk.get("ro"),
             "The EFI partition must be on a writable disk.")
     table = gpt_table(disk)
-    layout = automatic_layout(table)
-    xboot = [p for p in block_devices.values() if p["pkname"] == disk and p["parttype"] == XBOOTLDR]
+    disk_parts = {path: part for path, part in block_devices.items() if part["pkname"] == disk}
+    xboot = [part for part in disk_parts.values() if part["parttype"] == XBOOTLDR]
     require(len(xboot) <= 1, "The target disk must have at most one XBOOTLDR partition.")
     boot_partitions = [(esp, args.esp, "EFI")]
     if xboot:
@@ -304,6 +326,25 @@ def automatic_install(args, work, cleanup):
             require(device == part and row["fsroot"] == "/" and row["fstype"] == "vfat",
                     f"{mounted} must be a read-write mount of the entire {role} partition.")
 
+    roots = [part for part in disk_parts.values() if part["parttype"] == ROOT]
+    if len(roots) == 1 and all(
+        sum(part["parttype"] == kind for part in disk_parts.values()) == 2 for kind in SLOT_TYPES
+    ):
+        root = roots[0]
+        require(run("blkid", "-p", "-s", "TYPE", "-o", "value", root["path"]).strip() == "ext4",
+                "The existing root is not ext4. Select it with the manual layout.")
+        slots = find_slots(args, disk_parts)
+        section("EXISTING GNOME OS LAYOUT")
+        status("INFO", f"Reuse root: {root['path']}")
+        status("INFO", f"Reuse EFI: {esp['path']}")
+        for name, part in slots.items():
+            status("INFO", f"Reuse {slot_label(name)}: {part['path']}")
+        if args.plan or not confirm_word("REUSE", "Type REUSE to continue with these partitions."):
+            return False
+        mount_automatic_layout(args, root, esp, xboot, work, cleanup)
+        return True
+
+    layout = automatic_layout(table)
     gpt = []
     section("UNALLOCATED SPACE LAYOUT")
     status("INFO", f"Target disk: {disk}")
@@ -320,9 +361,7 @@ def automatic_install(args, work, cleanup):
     run("sgdisk", "--pretend", *gpt, disk)
     if args.plan:
         return False
-    status("INPUT", "Type CREATE to add these partitions in the unallocated space.")
-    if input("  Confirm: ").strip() != "CREATE":
-        status("INFO", "Installation cancelled.")
+    if not confirm_word("CREATE", "Type CREATE to add these partitions in the unallocated space."):
         return False
 
     require(gpt_table(disk) == table, "The partition table changed. Re-run the installer.")
@@ -354,11 +393,7 @@ def automatic_install(args, work, cleanup):
     root_node = new_parts[layout[0][-1]]["node"]
     status("INFO", f"Formatting the new root partition {root_node} as ext4.")
     run("mkfs.ext4", "-F", root_node, capture=False)
-    args.target = mount_for_install(new_devices[root_node], work / "root", "ext4", cleanup)
-    if args.esp is None:
-        args.esp = mount_for_install(esp, work / "esp", "vfat", cleanup)
-    if xboot and args.xbootldr is None:
-        args.xbootldr = mount_for_install(xboot[0], work / "boot", "vfat", cleanup)
+    mount_automatic_layout(args, new_devices[root_node], esp, xboot, work, cleanup)
     return True
 
 
@@ -679,9 +714,7 @@ def install(args, work):
             return
         print()
         status("WARN", "Continuing writes to the selected GNOME OS slots and EFI files.")
-        status("INPUT", "Type INSTALL to begin.")
-        if input("  Confirm: ").strip() != "INSTALL":
-            status("INFO", "Installation cancelled.")
+        if not confirm_word("INSTALL", "Type INSTALL to begin."):
             return
         current_mounts = mounts()
         for path in all_mounts.keys() | current_mounts.keys():

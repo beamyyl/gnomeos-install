@@ -12,7 +12,7 @@ To preview the automatic layout with a specific EFI device:
 ./gnomeos-install --auto --efi-device /dev/nvme0n1p1 --plan
 ```
 
-In the install flow, type `CREATE` to allocate the five partitions, format the new root, and mount it with the selected EFI partition. Then confirm the GNOME OS installation when prompted. If you stop after creating the partitions, they remain on disk. Mount the new root and the existing EFI partition and resume in manual mode using the newly created update slots.
+In the install flow, type `CREATE` to allocate the five partitions, format the new root, and mount it with the selected EFI partition. Then type `INSTALL` when prompted. If you stop after creating the partitions, run the same automatic mode again and select the same EFI partition. Type `REUSE` to continue with the existing layout. The same confirmation words work in upper or lower case.
 
 ## Prepare partitions manually
 
