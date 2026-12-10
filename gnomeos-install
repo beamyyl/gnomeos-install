@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Install GNOME OS from its upstream ISO using partitions mounted by the caller."""
+
+import argparse
+import contextlib
+import fcntl
+import filecmp
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+
+ROOT = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709"
+USR = "8484680c-9521-48c6-9c11-b0720656f69e"
+VERITY = "77ff5f63-e7b6-4633-acf4-1565b864c0e6"
+ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+XBOOTLDR = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
+MIB = 1024**2
+BOOTLOADER = "EFI/gnomeos-install/systemd-bootx64.efi"
+SLOTS = {
+    "usr_a": (USR, 4096, "gnomeos_usr_"),
+    "verity_a": (VERITY, 275, "gnomeos_usr_v_"),
+    "usr_b": (USR, 4096, "gnomeos_usr_"),
+    "verity_b": (VERITY, 275, "gnomeos_usr_v_"),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def run(*args, capture=True):
+    return subprocess.run(
+        list(map(str, args)), check=True, text=True,
+        stdout=subprocess.PIPE if capture else None,
+        env={**os.environ, "LC_ALL": "C"},
+    ).stdout
+
+
+def devices(*paths):
+    columns = "PATH,TYPE,PARTTYPE,PARTUUID,PARTLABEL,PARTN,PKNAME,MAJ:MIN,SIZE,RO,MOUNTPOINTS"
+    data = json.loads(run("lsblk", "--json", "--list", "--paths", "--bytes",
+                          "--output", columns, *paths))
+    return {entry["path"]: entry for entry in data["blockdevices"]}
+
+
+def mounts():
+    columns = "TARGET,MAJ:MIN,FSTYPE,FSROOT,VFS-OPTIONS,OPTIONS,UUID,SOURCE"
+    data = json.loads(run("findmnt", "--json", "--list", "--kernel", "--output", columns))
+    result = {}
+    for entry in data["filesystems"]:
+        result.setdefault(Path(entry["target"]), []).append(entry)
+    return result
+
+
+def mounted_partition(path, all_mounts, by_number, types):
+    rows = all_mounts.get(path, [])
+    require(len(rows) == 1, f"{path} must be a single mountpoint.")
+    row = rows[0]
+    part = by_number.get(row["maj:min"])
+    require(part and part["parttype"] in types, f"{path} has the wrong GPT partition type.")
+    require("rw" in row["vfs-options"].split(","), f"{path} must be mounted read-write.")
+    return part, row
+
+
+def check_platform():
+    require(os.geteuid() == 0, "Run this installer as root from Arch ISO.")
+    require(platform.machine() == "x86_64", "This installer requires x86-64.")
+    efi = Path("/sys/firmware/efi")
+    require((efi / "fw_platform_size").is_file() and
+            (efi / "fw_platform_size").read_text().strip() == "64",
+            "Boot Arch ISO in 64-bit UEFI mode.")
+    variables = efi / "efivars"
+    secure_boot = next(variables.glob("SecureBoot-*"), None)
+    require(secure_boot is None or secure_boot.read_bytes()[4:] == b"\x00",
+            "Boot with Secure Boot disabled for this install.")
+    for tool in ("lsblk", "findmnt", "losetup", "udevadm", "mount", "umount",
+                 "objcopy", "veritysetup", "sgdisk", "wipefs", "dd", "efibootmgr"):
+        require(shutil.which(tool), f"Missing required command: {tool}")
+
+
+@contextlib.contextmanager
+def source_image(iso, work):
+    with contextlib.ExitStack() as cleanup:
+        loop = run("losetup", "--find", "--show", "--read-only", "--partscan", iso).strip()
+        cleanup.callback(run, "losetup", "--detach", loop)
+        run("udevadm", "settle")
+        parts = devices(loop)
+
+        def one(kind):
+            matches = [part for part in parts.values() if part["parttype"] == kind]
+            require(len(matches) == 1, f"Expected one {kind} partition in the GNOME OS ISO.")
+            return matches[0]
+
+        esp = work / "source-esp"
+        esp.mkdir()
+        run("mount", "-t", "vfat", "-o", "ro,nosuid,nodev,noexec", one(ESP)["path"], esp)
+        cleanup.callback(run, "umount", esp)
+        kernels = list((esp / "EFI/Linux").glob("gnomeos_*.efi"))
+        require(len(kernels) == 1, "Expected one GNOME OS unified kernel image in the ISO.")
+        kernel = kernels[0]
+        version = kernel.stem.removeprefix("gnomeos_").split("+", 1)[0]
+        require(re.fullmatch(r"[a-zA-Z0-9._-]{1,22}", version),
+                f"Unrecognized GNOME OS version in {kernel.name}.")
+        loader = esp / "EFI/systemd/systemd-bootx64.efi"
+        require(loader.is_file(), "The ISO does not contain the upstream systemd-boot loader.")
+        cmdline = work / "cmdline"
+        run("objcopy", "--only-section=.cmdline", "--output-target=binary", kernel, cmdline)
+        match = re.search(rb"(?:^|\s)usrhash=([a-fA-F0-9]{64})(?=\s|$)",
+                          cmdline.read_bytes().rstrip(b"\x00"))
+        require(match, "The kernel image has no recognized /usr verity root hash.")
+        digest = match[1].decode().lower()
+        usr, verity = one(USR), one(VERITY)
+        for part, half in ((usr, digest[:32]), (verity, digest[32:])):
+            require(part["partuuid"] == str(uuid.UUID(hex=half)),
+                    "The ISO partition UUIDs do not match its kernel's verity hash.")
+        run("veritysetup", "verify", usr["path"], verity["path"], digest)
+        yield version, kernel, loader, usr, verity, digest
+
+
+def find_slots(args, disk_parts, source_ids):
+    result = {}
+    for name, (kind, size, prefix) in SLOTS.items():
+        explicit = getattr(args, name)
+        options = sorted((p for p in disk_parts.values() if p["parttype"] == kind),
+                         key=lambda p: p["partn"])
+        require(len(options) == 2, "The target disk must have exactly two /usr and two /usr verity partitions.")
+        first_id = source_ids[kind]
+        seeded = next((p for p in options if p["partuuid"] == first_id), None)
+        if seeded == options[1]:
+            options.reverse()
+        index = 1 if name.endswith("_b") else 0
+        part = disk_parts.get(str(explicit.resolve())) if explicit else options[index]
+        require(part in options, f"{name} must identify the corresponding GPT partition on the target disk.")
+        require(part not in result.values(), "Each update slot requires a different partition.")
+        require(part["size"] >= size * MIB and not part["ro"], f"{part['path']} must be a writable partition of at least {size} MiB.")
+        require(not any(part["mountpoints"] or []) and
+                not any((Path("/sys/dev/block") / part["maj:min"] / "holders").iterdir()),
+                f"{part['path']} is in use.")
+        signatures = run("wipefs", "--noheadings", "--output", "TYPE", part["path"]).split()
+        retry = name.endswith("_a") and part["partuuid"] == first_id and (
+            part["partlabel"] or "").startswith(prefix)
+        require(retry or (not signatures and part["partlabel"] in (None, "", prefix + "empty")),
+                f"{part['path']} must be an empty GNOME OS slot. Found label {part['partlabel']!r} and signatures {signatures}.")
+        require(name.endswith("_a") or part["partuuid"] != first_id,
+                f"{part['path']} is already assigned to slot A.")
+        result[name] = part
+    return result
+
+
+def fstab_path(path):
+    return str(path).replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+
+
+def make_fstab(target, boot_mounts, all_mounts):
+    entries = {}
+    paths = {path for path in all_mounts if path.is_relative_to(target)} | boot_mounts.keys()
+    for path in sorted(paths):
+        rows = all_mounts[path]
+        require(len(rows) == 1, f"Multiple mounts at {path}.")
+        row = rows[0]
+        if path in boot_mounts:
+            installed = boot_mounts[path]
+        elif path == target:
+            installed = "/"
+        else:
+            relative = path.relative_to(target)
+            require(relative.parts[0] not in ("usr", "etc", "dev", "proc", "sys", "run"),
+                    f"/{relative} is reserved by GNOME OS.")
+            installed = f"/{relative}"
+        require(installed not in entries, f"Multiple filesystems would mount at {installed}.")
+        require(row["uuid"] and (row["source"] or "").startswith("/dev/"),
+                f"Mount {path} needs a local block filesystem with a UUID.")
+        fstype = row["fstype"]
+        require(row["fsroot"] == "/" or fstype == "btrfs" and "subvol=" in row["options"],
+                f"Mount {path} must use a full filesystem or a Btrfs subvolume.")
+        check = "0"
+        if fstype in ("ext2", "ext3", "ext4", "vfat"):
+            check = "1" if installed == "/" else "2"
+        entries[installed] = ["UUID=" + row["uuid"], fstab_path(installed), fstype,
+                              fstab_path(row["options"]), "0", check]
+    require("/" in entries, "Could not generate an fstab entry for the mounted root.")
+    return "# Generated by gnomeos-install\n" + "".join(
+        "\t".join(entries[path]) + "\n" for path in sorted(entries))
+
+
+def check_root(target, all_mounts, fstab, boot_mounts):
+    """Allow empty mountpoint directories and files left by this same install."""
+    mountpoints = {path for path in all_mounts if path != target and path.is_relative_to(target)}
+    directories = {target / name for name in ("usr", "etc", "efi", "boot", "boot/efi")}
+    directories.update(target / path.lstrip("/") for path in boot_mounts.values())
+    for path in tuple(mountpoints | directories):
+        directories.update(parent for parent in path.parents if parent.is_relative_to(target))
+    for base, dirs, files in os.walk(target):
+        base = Path(base)
+        for name in dirs[:]:
+            path = base / name
+            require(not path.is_symlink(), f"The target root contains a symlink: {path}")
+            if path in mountpoints or path == target / "lost+found":
+                dirs.remove(name)
+            else:
+                require(path in directories, f"The target root is not empty: {path}")
+        for name in files:
+            path = base / name
+            require(not path.is_symlink() and path == target / "etc/fstab" and path.read_text() == fstab,
+                    f"The target root is not empty: {path}")
+
+
+def install_file(destination, source=None, content=None):
+    if destination.exists():
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stage:
+        temporary = Path(stage.name)
+        try:
+            if source:
+                with source.open("rb") as stream:
+                    shutil.copyfileobj(stream, stage)
+            else:
+                stage.write(content.encode())
+            stage.flush()
+            if content is not None:
+                os.fchmod(stage.fileno(), 0o644)
+            os.fsync(stage.fileno())
+            stage.close()
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def register_boot(disk, esp):
+    loader = "\\" + BOOTLOADER.replace("/", "\\")
+    listing = run("efibootmgr", "-v")
+    order = re.search(r"^BootOrder:\s*([0-9A-Fa-f,]+)$", listing, re.MULTILINE)
+    entries = order[1].upper().split(",") if order else []
+
+    def find_entry(output):
+        for line in output.splitlines():
+            match = re.match(r"Boot([0-9A-Fa-f]{4})\*", line)
+            if match and esp["partuuid"].lower() in line.lower() and loader.lower() in line.lower():
+                return match[1].upper()
+
+    entry = find_entry(listing)
+    if entry is None:
+        run("efibootmgr", "--create-only", "--disk", disk, "--part", esp["partn"],
+            "--label", "GNOME OS", "--loader", loader)
+        entry = find_entry(run("efibootmgr", "-v"))
+        require(entry, "UEFI did not report the new GNOME OS boot entry.")
+    if entry not in entries:
+        run("efibootmgr", "--bootorder", ",".join([*entries, entry]))
+
+
+def install(args, work):
+    target = args.target.resolve(strict=True)
+    require(target != Path("/"), "Mount the install root at a directory such as /mnt.")
+    iso = args.iso.resolve(strict=True)
+    require(stat.S_ISREG(iso.stat().st_mode), "Pass the GNOME OS ISO as a regular file.")
+    all_mounts = mounts()
+    disk_devices = devices()
+    by_number = {part["maj:min"]: part for part in disk_devices.values()}
+    root, root_mount = mounted_partition(target, all_mounts, by_number, (ROOT,))
+    require(root_mount["fstype"] in ("ext4", "btrfs") and root_mount["fsroot"] == "/",
+            "Mount an empty ext4 or top-level single-device Btrfs filesystem as root.")
+    if root_mount["fstype"] == "btrfs":
+        default = run("btrfs", "subvolume", "get-default", target).split()
+        require(default[:2] == ["ID", "5"] and
+                len(re.findall(r"\bdevid\s", run("btrfs", "filesystem", "show", target))) == 1,
+                "The Btrfs root must be a single-device filesystem with default subvolume ID 5.")
+    disk = root["pkname"]
+    disk_parts = {name: part for name, part in disk_devices.items() if part["pkname"] == disk}
+    require(disk and sum(p["parttype"] == ROOT for p in disk_parts.values()) == 1,
+            "The target disk must have exactly one x86-64 root-type GPT partition.")
+    esp_candidates = [target / location for location in ("efi", "boot/efi", "boot")
+                      if any(by_number.get(m["maj:min"], {}).get("parttype") == ESP
+                             for m in all_mounts.get(target / location, []))]
+    require(args.esp or len(esp_candidates) == 1, "Mount an EFI System Partition and specify --esp if needed.")
+    esp_path = args.esp.resolve(strict=True) if args.esp else esp_candidates[0]
+    esp, esp_mount = mounted_partition(esp_path, all_mounts, by_number, (ESP,))
+    require(esp["pkname"] == disk and esp_mount["fstype"] == "vfat" and esp_mount["fsroot"] == "/",
+            "Mount the entire FAT EFI System Partition from the root disk.")
+    boot_path = esp_path
+    esp_location = "/" + str(esp_path.relative_to(target)) if esp_path.is_relative_to(target) else None
+    if esp_location not in ("/efi", "/boot/efi", "/boot") or args.xbootldr and esp_location == "/boot":
+        esp_location = "/efi"
+    boot_mounts = {esp_path: esp_location}
+    if args.xbootldr:
+        boot_path = args.xbootldr.resolve(strict=True)
+        boot, boot_mount = mounted_partition(boot_path, all_mounts, by_number, (XBOOTLDR,))
+        require(boot["pkname"] == disk and boot_mount["fstype"] == "vfat" and boot_mount["fsroot"] == "/",
+                "Mount the entire FAT XBOOTLDR partition from the root disk.")
+        boot_mounts[boot_path] = "/boot"
+    extra_boot = [p for p in disk_parts.values() if p["parttype"] == XBOOTLDR]
+    require(len(extra_boot) == bool(args.xbootldr),
+            "If the target disk has an XBOOTLDR partition, mount it and pass --xbootldr.")
+    require(all(path != target and not target.is_relative_to(path) for path in boot_mounts),
+            "The target root must be outside the EFI and XBOOTLDR mounts.")
+    fstab = make_fstab(target, boot_mounts, all_mounts)
+    check_root(target, all_mounts, fstab, boot_mounts)
+
+    with source_image(iso, work) as (version, kernel, loader, usr, verity, digest):
+        sources = {USR: usr, VERITY: verity}
+        source_ids = {kind: part["partuuid"] for kind, part in sources.items()}
+        slots = find_slots(args, disk_parts, source_ids)
+        selected = {part["path"] for part in slots.values()}
+        require(not any(p["partuuid"] in source_ids.values() and p["path"] not in selected
+                        for p in disk_devices.values()),
+                "Another connected disk already has this GNOME OS release's partition UUIDs.")
+        copies = [(esp_path, esp_path / BOOTLOADER, loader),
+                  (boot_path, boot_path / "EFI/Linux" / kernel.name, kernel)]
+        for _, destination, source in copies:
+            require(not destination.exists() or filecmp.cmp(destination, source, shallow=False),
+                    f"EFI file already exists with different contents: {destination}.")
+        for mount in {esp_path, boot_path}:
+            needed = sum(src.stat().st_size for filesystem, dst, src in copies
+                         if filesystem == mount and not dst.exists())
+            reserve = kernel.stat().st_size + 16 * MIB if mount == boot_path else 0
+            require(shutil.disk_usage(mount).free >= needed + reserve,
+                    f"Insufficient space on {mount} for installation and the next kernel update.")
+        for name, part in slots.items():
+            if name.endswith("_a"):
+                require(part["size"] >= sources[part["parttype"]]["size"],
+                        f"{part['path']} is smaller than the source partition.")
+
+        print(f"GNOME OS {version} → {target} ({root['path']})")
+        for name, part in slots.items():
+            print(f"  {name}: {part['path']}")
+        print(f"  EFI loader: {esp_path / BOOTLOADER}")
+        print(f"  Kernel: {boot_path / 'EFI/Linux' / kernel.name}")
+        print(fstab, end="")
+        if args.plan:
+            return
+        if input("Type INSTALL to write these partitions and boot files: ") != "INSTALL":
+            print("Installation cancelled.")
+            return
+        current_mounts = mounts()
+        for path in all_mounts.keys() | current_mounts.keys():
+            if path in boot_mounts or path.is_relative_to(target):
+                require(all_mounts.get(path) == current_mounts.get(path),
+                        "The target mount layout changed. Re-run the installer.")
+        current_parts = {name: part for name, part in devices().items() if part["pkname"] == disk}
+        require(find_slots(args, current_parts, source_ids) == slots,
+                "The update slots changed. Re-run the installer.")
+        check_root(target, current_mounts, fstab, boot_mounts)
+
+        gpt = []
+        for name, part in slots.items():
+            kind, _, prefix = SLOTS[name]
+            number = part["partn"]
+            if name.endswith("_a"):
+                gpt.append(f"--partition-guid={number}:{source_ids[kind]}")
+            gpt.append(f"--change-name={number}:{prefix + (version if name.endswith('_a') else 'empty')}")
+        # Claim the two slots first so an interrupted copy can be retried.
+        run("sgdisk", *gpt, disk, capture=False)
+        for name in ("usr_a", "verity_a"):
+            part = slots[name]
+            run("dd", f"if={sources[part['parttype']]['path']}", f"of={part['path']}",
+                "bs=4M", "conv=fsync", "status=progress", capture=False)
+        run("veritysetup", "verify", slots["usr_a"]["path"], slots["verity_a"]["path"], digest)
+        (target / "usr").mkdir(exist_ok=True)
+        for path in boot_mounts.values():
+            (target / path.lstrip("/")).mkdir(parents=True, exist_ok=True)
+        install_file(target / "etc/fstab", content=fstab)
+        for _, destination, source in copies:
+            install_file(destination, source=source)
+        os.sync()
+        register_boot(disk, esp)
+    print("Installation complete. Select GNOME OS in the firmware boot menu.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", type=Path, default=Path("/mnt"), help="mounted root (default: /mnt)")
+    parser.add_argument("--iso", type=Path, required=True, help="upstream x86-64 GNOME OS ISO")
+    parser.add_argument("--esp", type=Path, help="mounted EFI System Partition")
+    parser.add_argument("--xbootldr", type=Path, help="mounted extended boot partition, if present")
+    for slot in SLOTS:
+        parser.add_argument("--" + slot.replace("_", "-"), type=Path, help="override the detected slot device")
+    parser.add_argument("--plan", action="store_true", help="validate and show the plan without writing to the target")
+    args = parser.parse_args()
+    check_platform()
+    with open("/run/gnomeos-install.lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix="gnomeos-install-", dir="/run") as temp:
+            install(args, Path(temp))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError, EOFError) as error:
+        sys.exit(f"gnomeos-install: {error}")
