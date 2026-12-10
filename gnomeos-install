@@ -25,6 +25,7 @@ XBOOTLDR = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
 MIB = 1024**2
 BOOTLOADER = "EFI/gnomeos-install/systemd-bootx64.efi"
 NIGHTLY_URL = "https://os.gnome.org/download/latest/gnome_os_x86_64.iso"
+AUTO_ROOT_MIB = 1024
 SLOT_TYPES = {USR: ("/usr", "8314"), VERITY: ("/usr verity", "8319")}
 SLOTS = {
     "usr_a": (USR, 4096, "gnomeos_usr_"),
@@ -59,6 +60,18 @@ def welcome(args):
     banner = f"╔{border}╗\n║{title:^58}║\n╚{border}╝"
     print(f"\n\033[36m{banner}\033[0m\n" if terminal else f"\n{banner}\n")
     status("INFO", "Boot mode: UEFI (x86-64, GPT)")
+    if not args.auto and args.target is None:
+        status("INPUT", "Where should GNOME OS be installed?")
+        print("  1) Use partitions you already mounted")
+        print("  2) Create GNOME OS partitions in unallocated space")
+        while True:
+            choice = input("  Choice [1]: ").strip() or "1"
+            if choice in ("1", "2"):
+                args.auto = choice == "2"
+                break
+            status("WARN", "Enter 1 or 2.")
+    if args.auto:
+        return
     status("INFO", "Prepare and mount your partitions before continuing.")
     print()
     print("  Required partition layout (all on the same GPT disk):")
@@ -177,6 +190,176 @@ def check_platform():
     for tool in ("lsblk", "findmnt", "losetup", "udevadm", "mount", "umount",
                  "objcopy", "veritysetup", "sgdisk", "wipefs", "dd", "efibootmgr"):
         require(shutil.which(tool), f"Missing required command: {tool}")
+
+
+def gpt_table(disk):
+    table = json.loads(run("sfdisk", "--json", disk))["partitiontable"]
+    require(table["label"] == "gpt", f"{disk} must already have a GPT partition table.")
+    return table
+
+
+def automatic_layout(table):
+    sector_size = table["sectorsize"]
+    require(MIB % sector_size == 0, "The disk's logical sector size is unsupported.")
+    alignment = MIB // sector_size
+    partitions = sorted(table["partitions"], key=lambda part: part["start"])
+    require(not any(part["type"].lower() in (ROOT, USR, VERITY) for part in partitions),
+            "The disk already has GNOME OS root or update partition types. Use the manual layout to select those partitions.")
+    gaps = []
+    start = table["firstlba"]
+    for boundary in [*partitions, {"start": table["lastlba"] + 1, "size": 0}]:
+        begin = (start + alignment - 1) // alignment * alignment
+        end = boundary["start"] // alignment * alignment
+        if end > begin:
+            gaps.append((begin, end))
+        start = boundary["start"] + boundary["size"]
+    start, end = max(gaps, key=lambda gap: gap[1] - gap[0], default=(0, 0))
+    slot_mib = sum(size for _, size, _ in SLOTS.values())
+    available_mib = (end - start) // alignment
+    require(available_mib >= AUTO_ROOT_MIB + slot_mib,
+            f"The largest aligned free area is {available_mib} MiB. "
+            f"Automatic setup needs {AUTO_ROOT_MIB + slot_mib} MiB of contiguous unallocated space.")
+
+    disk = table["device"]
+    numbers = {int(part["node"].removeprefix(disk).removeprefix("p")) for part in partitions}
+    sizes = [("root", ROOT, available_mib - slot_mib)]
+    sizes.extend((name, kind, size) for name, (kind, size, _) in SLOTS.items())
+    layout = []
+    number = 1
+    for name, kind, size in sizes:
+        while number in numbers:
+            number += 1
+        sectors = size * alignment
+        layout.append((name, number, start, sectors, kind, str(uuid.uuid4())))
+        start += sectors
+        number += 1
+    return layout
+
+
+def choose_efi(args, block_devices):
+    if args.esp:
+        by_number = {part["maj:min"]: part for part in block_devices.values()}
+        part, _ = mounted_partition(args.esp.resolve(strict=True), mounts(), by_number, ESP)
+        return part
+    candidates = {path: part for path, part in block_devices.items()
+                  if part["parttype"] == ESP
+                  and block_devices.get(part["pkname"], {}).get("type") == "disk"}
+    if args.efi_device:
+        path = str(args.efi_device.resolve(strict=True))
+        require(path in candidates, f"{path} is not an EFI System Partition.")
+        return candidates[path]
+    require(candidates, "No existing EFI System Partition was found.")
+    require(sys.stdin.isatty(), "Choose the existing EFI partition with --efi-device or --esp.")
+    status("INPUT", "Choose the existing EFI System Partition on the GNOME OS disk.")
+    choices = {str(index): part for index, part in enumerate(candidates.values(), 1)}
+    for choice, part in choices.items():
+        print(f"  {choice}) {part['path']} ({part['size'] // MIB} MiB) on {part['pkname']}")
+    while True:
+        choice = input("  EFI partition number: ").strip()
+        if choice in choices:
+            return choices[choice]
+        status("WARN", "Enter one of the numbers shown above.")
+
+
+def mount_for_install(part, path, fstype, cleanup):
+    existing = [mount for mount in part["mountpoints"] or [] if mount]
+    if existing:
+        require(len(existing) == 1, f"{part['path']} has multiple mounts. Specify the desired mount path.")
+        return Path(existing[0])
+    path.mkdir()
+    run("mount", "-t", fstype, part["path"], path)
+    cleanup.callback(run, "umount", path)
+    return path
+
+
+def automatic_install(args, work, cleanup):
+    for tool in ("sfdisk", "partx", "mkfs.ext4", "blkid"):
+        require(shutil.which(tool), f"Missing required command: {tool}")
+    block_devices = devices()
+    esp = choose_efi(args, block_devices)
+    disk = esp["pkname"]
+    target_disk = block_devices.get(disk, {})
+    require(target_disk.get("type") == "disk" and not target_disk.get("ro"),
+            "The EFI partition must be on a writable disk.")
+    table = gpt_table(disk)
+    layout = automatic_layout(table)
+    xboot = [p for p in block_devices.values() if p["pkname"] == disk and p["parttype"] == XBOOTLDR]
+    require(len(xboot) <= 1, "The target disk must have at most one XBOOTLDR partition.")
+    boot_partitions = [(esp, args.esp, "EFI")]
+    if xboot:
+        boot_partitions.append((xboot[0], args.xbootldr, "XBOOTLDR"))
+    else:
+        require(args.xbootldr is None, "There is no XBOOTLDR partition on the target disk.")
+    by_number = {entry["maj:min"]: entry for entry in block_devices.values()}
+    all_mounts = mounts()
+    for part, explicit, role in boot_partitions:
+        require(run("blkid", "-p", "-s", "TYPE", "-o", "value", part["path"]).strip() == "vfat",
+                f"The selected {role} partition must use FAT.")
+        existing = [path for path in part["mountpoints"] or [] if path]
+        if explicit is None:
+            require(len(existing) <= 1, f"{part['path']} has multiple mounts. Specify the desired mount path.")
+        if explicit or existing:
+            mounted = explicit.resolve(strict=True) if explicit else Path(existing[0])
+            device, row = mounted_partition(mounted, all_mounts, by_number, part["parttype"])
+            require(device == part and row["fsroot"] == "/" and row["fstype"] == "vfat",
+                    f"{mounted} must be a read-write mount of the entire {role} partition.")
+
+    gpt = []
+    section("UNALLOCATED SPACE LAYOUT")
+    status("INFO", f"Target disk: {disk}")
+    status("INFO", f"Reuse EFI: {esp['path']}")
+    if xboot:
+        status("INFO", f"Reuse XBOOTLDR: {xboot[0]['path']}")
+    for name, number, start, sectors, kind, partition_uuid in layout:
+        end = start + sectors - 1
+        gpt.extend((f"--new={number}:{start}:{end}", f"--typecode={number}:{kind}",
+                    f"--partition-guid={number}:{partition_uuid}"))
+        label = "Root (ext4)" if name == "root" else slot_label(name)
+        print(f"  New partition {number}: {label}, {sectors * table['sectorsize'] // MIB} MiB "
+              f"(sectors {start}–{end})")
+    run("sgdisk", "--pretend", *gpt, disk)
+    if args.plan:
+        return False
+    status("INPUT", "Type CREATE to add these partitions in the unallocated space.")
+    if input("  Confirm: ").strip() != "CREATE":
+        status("INFO", "Installation cancelled.")
+        return False
+
+    require(gpt_table(disk) == table, "The partition table changed. Re-run the installer.")
+    run("sgdisk", *gpt, disk, capture=False)
+    run("udevadm", "settle")
+    current_table = gpt_table(disk)
+    previous = {part["node"]: part for part in table["partitions"]}
+    current = {part["node"]: part for part in current_table["partitions"]}
+    require(all(current.get(node) == part for node, part in previous.items()),
+            "The existing partition entries changed unexpectedly. Stopping before formatting.")
+    new_parts = {part["uuid"].lower(): part for node, part in current.items() if node not in previous}
+    require(len(new_parts) == len(layout), "The new partition table does not match the preview.")
+    for _, number, start, sectors, kind, partition_uuid in layout:
+        part = new_parts.get(partition_uuid)
+        require(part and (part["start"], part["size"], part["type"].lower()) == (start, sectors, kind),
+                "The new partition table does not match the preview.")
+        if not Path(part["node"]).exists():
+            run("partx", "--add", "--nr", number, disk)
+    run("udevadm", "settle")
+    new_devices = devices(disk)
+    for name, _, _, _, kind, partition_uuid in layout:
+        part = new_parts[partition_uuid]
+        node = part["node"]
+        device = new_devices.get(node, {})
+        require(device.get("partuuid") == partition_uuid and device.get("parttype") == kind,
+                f"The kernel did not recognize the new partition {node}.")
+        if name != "root":
+            run("wipefs", "--all", node)
+    root_node = new_parts[layout[0][-1]]["node"]
+    status("INFO", f"Formatting the new root partition {root_node} as ext4.")
+    run("mkfs.ext4", "-F", root_node, capture=False)
+    args.target = mount_for_install(new_devices[root_node], work / "root", "ext4", cleanup)
+    if args.esp is None:
+        args.esp = mount_for_install(esp, work / "esp", "vfat", cleanup)
+    if xboot and args.xbootldr is None:
+        args.xbootldr = mount_for_install(xboot[0], work / "boot", "vfat", cleanup)
+    return True
 
 
 @contextlib.contextmanager
@@ -548,24 +731,34 @@ def install(args, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--auto", action="store_true", help="create GNOME OS partitions in unallocated space")
     parser.add_argument("--target", type=Path, help="mounted root (default: /mnt)")
     parser.add_argument("--iso", type=Path, help="use a local GNOME OS ISO instead of downloading")
     parser.add_argument("--download-dir", type=Path, help="temporary download storage (default: target root)")
-    parser.add_argument("--esp", type=Path, help="mounted EFI System Partition")
+    efi_choices = parser.add_mutually_exclusive_group()
+    efi_choices.add_argument("--esp", type=Path, help="mounted EFI System Partition")
+    efi_choices.add_argument("--efi-device", type=Path, help="existing EFI partition device for --auto")
     parser.add_argument("--xbootldr", type=Path, help="mounted extended boot partition, if present")
     for slot in SLOTS:
         parser.add_argument("--" + slot.replace("_", "-"), type=Path, help="override the detected slot device")
     parser.add_argument("--plan", action="store_true", help="validate and show the plan without writing to the target")
     args = parser.parse_args()
+    if args.efi_device and not args.auto:
+        parser.error("--efi-device requires --auto")
     check_platform()
     if sys.stdin.isatty() and not args.plan:
         welcome(args)
-    if args.target is None:
+    if args.auto and (args.target or any(getattr(args, name) for name in SLOTS)):
+        parser.error("--auto chooses the root and update slots from unallocated space")
+    if not args.auto and args.target is None:
         args.target = Path("/mnt")
     with open("/run/gnomeos-install.lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(prefix="gnomeos-install-", dir="/run") as temp:
-            install(args, Path(temp))
+            work = Path(temp)
+            with contextlib.ExitStack() as cleanup:
+                if not args.auto or automatic_install(args, work, cleanup):
+                    install(args, work)
 
 
 if __name__ == "__main__":

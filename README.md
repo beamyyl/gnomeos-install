@@ -1,8 +1,20 @@
 # GNOME OS installer for Arch ISO
 
-Boot the stock Arch ISO in x86-64 UEFI mode, mount your partitions, and run `./gnomeos-install`. The installer downloads [GNOME OS Nightly](https://os.gnome.org/docs/ci-outputs.html) and follows the [GNOME OS dual-boot layout](https://os.gnome.org/docs/manual-dual-boot.html).
+Boot the stock Arch ISO in x86-64 UEFI mode and run `./gnomeos-install`. You can create the GNOME OS partitions in unallocated space or supply your own mounts. The installer downloads [GNOME OS Nightly](https://os.gnome.org/docs/ci-outputs.html) and follows the [GNOME OS dual-boot layout](https://os.gnome.org/docs/manual-dual-boot.html).
 
-## Prepare the target
+## Install into unallocated space
+
+Choose **Create GNOME OS partitions in unallocated space** and select an existing EFI System Partition on the target disk. The installer uses the largest contiguous, MiB-aligned free range. It reserves two 4 GiB `/usr` slots and two 275 MiB verity slots, then gives the rest to a new ext4 root. The partition layout needs at least 9,766 MiB of contiguous free space, including 1 GiB for root. If the new root is too small to hold the temporary download, use `--download-dir` to stage it elsewhere. Existing partitions stay in place, and the installer reuses the selected EFI partition without formatting it. If the disk already has an XBOOTLDR partition, the installer also reuses it.
+
+To preview the automatic layout with a specific EFI device:
+
+```sh
+./gnomeos-install --auto --efi-device /dev/nvme0n1p1 --plan
+```
+
+In the install flow, type `CREATE` to allocate the five partitions, format the new root, and mount it with the selected EFI partition. Then confirm the GNOME OS installation when prompted. If you stop after creating the partitions, they remain on disk. Mount the new root and the existing EFI partition and resume in manual mode using the newly created update slots.
+
+## Prepare partitions manually
 
 Use your preferred partition editor. The root, EFI System Partition (ESP), update slots, and optional XBOOTLDR must be on the same GPT disk. You choose their positions and live mount paths. Secure Boot must be disabled for this installer.
 
@@ -23,16 +35,16 @@ Mount optional data filesystems such as `/home` under the target root. The insta
 If any installer dependencies are missing from your Arch ISO, install them in the live environment.
 
 ```sh
-pacman -S --needed python binutils btrfs-progs cryptsetup curl efibootmgr gptfdisk
+pacman -S --needed python binutils btrfs-progs cryptsetup curl efibootmgr gptfdisk e2fsprogs
 ```
 
-Start the installer after mounting your partitions.
+To start the manual flow after mounting your partitions:
 
 ```sh
 ./gnomeos-install
 ```
 
-Enter your root mount path or accept `/mnt`. The installer detects the mounted EFI and XBOOTLDR partitions on that disk. Review the summary, confirm the download, and type `INSTALL` after image verification. The installer seeds slot A, records the filesystem mounts, and adds a GNOME OS entry to the UEFI boot order. After installation, unmount your filesystems and select **GNOME OS** from the firmware boot menu.
+Choose **Use partitions you already mounted**, then enter your root mount path or accept `/mnt`. The installer detects the mounted EFI and XBOOTLDR partitions on that disk. Review the summary, confirm the download, and type `INSTALL` after image verification. The installer seeds slot A, records the filesystem mounts, and adds a GNOME OS entry to the UEFI boot order. After installation, unmount your filesystems and select **GNOME OS** from the firmware boot menu.
 
 Use `--plan` to check the mount layout without downloading anything. The download needs several gigabytes of temporary space on the target root. Use `--download-dir /path/to/mounted/storage` to put it on another filesystem, or `--iso /path/to/gnome_os_x86_64.iso` to install from an existing copy offline. The installer removes its temporary download on exit.
 
