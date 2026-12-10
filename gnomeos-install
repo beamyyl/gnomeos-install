@@ -104,14 +104,23 @@ def mounts():
     return result
 
 
-def mounted_partition(path, all_mounts, by_number, types):
+def mounted_partition(path, all_mounts, by_number, kind=None):
     rows = all_mounts.get(path, [])
     require(len(rows) == 1, f"{path} must be a single mountpoint.")
     row = rows[0]
     part = by_number.get(row["maj:min"])
-    require(part and part["parttype"] in types, f"{path} has the wrong GPT partition type.")
+    require(part and part["type"] == "part", f"{path} must be mounted from a disk partition.")
+    if kind is not None:
+        require(part["parttype"] == kind, f"{path} has the wrong GPT partition type.")
     require("rw" in row["vfs-options"].split(","), f"{path} must be mounted read-write.")
     return part, row
+
+
+def check_root_partition(root, disk_parts):
+    for path, part in disk_parts.items():
+        if path != root["path"] and part["parttype"] == ROOT:
+            raise ValueError(f"{path} is already marked as a discoverable x86-64 root. "
+                             "GNOME OS could boot from that partition instead of the selected root.")
 
 
 def select_boot_mount(explicit, kind, description, disk, all_mounts, by_number):
@@ -367,7 +376,7 @@ def install(args, work):
     all_mounts = mounts()
     disk_devices = devices()
     by_number = {part["maj:min"]: part for part in disk_devices.values()}
-    root, root_mount = mounted_partition(target, all_mounts, by_number, (ROOT,))
+    root, root_mount = mounted_partition(target, all_mounts, by_number)
     require(root_mount["fstype"] in ("ext4", "btrfs") and root_mount["fsroot"] == "/",
             "Mount an empty ext4 or top-level single-device Btrfs filesystem as root.")
     if root_mount["fstype"] == "btrfs":
@@ -377,11 +386,12 @@ def install(args, work):
                 "The Btrfs root must be a single-device filesystem with default subvolume ID 5.")
     disk = root["pkname"]
     disk_parts = {name: part for name, part in disk_devices.items() if part["pkname"] == disk}
-    require(disk and sum(p["parttype"] == ROOT for p in disk_parts.values()) == 1,
-            "The target disk must have exactly one x86-64 root-type GPT partition.")
+    require(disk and root["partn"], "Could not identify the mounted root's disk and partition number.")
+    check_root_partition(root, disk_parts)
+    mark_root = root["parttype"] != ROOT
     status("INFO", f"Root mount verified: {root['path']} at {target}")
     esp_path = select_boot_mount(args.esp, ESP, "the EFI System Partition", disk, all_mounts, by_number)
-    esp, esp_mount = mounted_partition(esp_path, all_mounts, by_number, (ESP,))
+    esp, esp_mount = mounted_partition(esp_path, all_mounts, by_number, ESP)
     require(esp["pkname"] == disk and esp_mount["fstype"] == "vfat" and esp_mount["fsroot"] == "/",
             "Mount the entire FAT EFI System Partition from the root disk.")
     boot_path = esp_path
@@ -394,7 +404,7 @@ def install(args, work):
     if args.xbootldr or extra_boot:
         boot_path = select_boot_mount(args.xbootldr, XBOOTLDR, "the XBOOTLDR partition",
                               disk, all_mounts, by_number)
-        boot, boot_mount = mounted_partition(boot_path, all_mounts, by_number, (XBOOTLDR,))
+        boot, boot_mount = mounted_partition(boot_path, all_mounts, by_number, XBOOTLDR)
         require(boot["pkname"] == disk and boot_mount["fstype"] == "vfat" and boot_mount["fsroot"] == "/",
                 "Mount the entire FAT XBOOTLDR partition from the root disk.")
         boot_mounts[boot_path] = "/boot"
@@ -406,6 +416,8 @@ def install(args, work):
     section("INSTALLATION SUMMARY")
     status("INFO", f"Target disk: {disk}")
     status("INFO", f"Root: {root['path']} at {target}")
+    if mark_root:
+        status("INFO", f"Mark {root['path']} as the GNOME OS root for UEFI boot.")
     status("INFO", f"EFI: {esp['path']} at {esp_path}")
     if boot_path != esp_path:
         status("INFO", f"XBOOTLDR: {boot['path']} at {boot_path}")
@@ -467,6 +479,9 @@ def install(args, work):
                 require(all_mounts.get(path) == current_mounts.get(path),
                         "The target mount layout changed. Re-run the installer.")
         current_parts = {name: part for name, part in devices().items() if part["pkname"] == disk}
+        require(current_parts.get(root["path"]) == root,
+                "The root partition changed. Re-run the installer.")
+        check_root_partition(root, current_parts)
         require(find_slots(args, current_parts, source_ids) == slots,
                 "The update slots changed. Re-run the installer.")
         check_root(target, current_mounts, fstab, boot_mounts)
@@ -474,6 +489,8 @@ def install(args, work):
         section("INSTALLING GNOME OS")
         status("INFO", "Preparing the GNOME OS update slots.")
         gpt = []
+        if mark_root:
+            gpt.append(f"--typecode={root['partn']}:{ROOT}")
         for name, part in slots.items():
             kind, _, prefix = SLOTS[name]
             number = part["partn"]

@@ -8,13 +8,13 @@ Use your preferred partition editor. The root, EFI System Partition (ESP), updat
 
 | Role | GPT type name in `sgdisk` | `sgdisk` code | Preparation |
 | --- | --- | --- | --- |
-| Root | Linux x86-64 root (/) | `8304` | Empty ext4 or single-device Btrfs with its top level as the default. Mount it read-write. |
+| Root | Linux filesystem or Linux x86-64 root (/) | `8300` or `8304` | Empty ext4 or single-device Btrfs with its top level as the default. Mount it read-write. |
 | ESP | EFI system partition | `ef00` | Mount the existing FAT partition read-write. |
 | Optional XBOOTLDR | Extended boot loader partition | `ea00` | Mount a FAT partition read-write if the shared ESP is small. |
 | Two `/usr` slots | Linux x86-64 /usr | Use GUID `8484680c-9521-48c6-9c11-b0720656f69e` | At least 4 GiB each. Leave both unformatted and unmounted. |
 | Two verity slots | Linux x86-64 /usr verity | Use GUID `77ff5f63-e7b6-4633-acf4-1565b864c0e6` | At least 275 MiB each. Leave both unformatted and unmounted. |
 
-Leave the four update slot labels blank on a fresh install. The installer uses partition order for slot A and slot B by default. Override individual choices with `--usr-a`, `--verity-a`, `--usr-b`, and `--verity-b`. The adapter uses GPT autodiscovery for root, so only one partition on the target disk may have the x86-64 root type.
+Leave the four update slot labels blank on a fresh install. The installer uses partition order for slot A and slot B by default. Override individual choices with `--usr-a`, `--verity-a`, `--usr-b`, and `--verity-b`. At install time, the installer marks the selected root as type `8304` so GNOME OS can discover it at boot. This changes only the partition type. If the disk already has another partition with that type, the installer reports the conflicting device.
 
 Mount optional data filesystems such as `/home` under the target root. The installer generates `/etc/fstab` from the mounts. The ESP can be mounted inside or outside the target. For the installed system it uses `/efi`, `/boot/efi`, or `/boot`, mapping an arbitrary live ESP location to `/efi`. A mounted XBOOTLDR becomes `/boot`. Allow space for the current and next kernel on the partition that will hold them. Plain ext4 and top-level Btrfs roots are supported. Encrypted roots and Btrfs root subvolumes need their own early boot configuration.
 
