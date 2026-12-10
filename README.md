@@ -11,8 +11,8 @@ Use your preferred partition editor. The root, EFI System Partition (ESP), updat
 | Root | Linux filesystem or Linux x86-64 root (/) | `8300` or `8304` | Empty ext4 or single-device Btrfs with its top level as the default. Mount it read-write. |
 | ESP | EFI system partition | `ef00` | Mount the existing FAT partition read-write. |
 | Optional XBOOTLDR | Extended boot loader partition | `ea00` | Mount a FAT partition read-write if the shared ESP is small. |
-| Two `/usr` slots | Linux x86-64 /usr | Use GUID `8484680c-9521-48c6-9c11-b0720656f69e` | At least 4 GiB each. Leave both unformatted and unmounted. |
-| Two verity slots | Linux x86-64 /usr verity | Use GUID `77ff5f63-e7b6-4633-acf4-1565b864c0e6` | At least 275 MiB each. Leave both unformatted and unmounted. |
+| Two `/usr` slots | Linux x86-64 /usr | `8314` | At least 4 GiB each. Leave both unformatted and unmounted. |
+| Two verity slots | Linux x86-64 /usr verity | `8319` | At least 275 MiB each. Leave both unformatted and unmounted. |
 
 Leave the four update slot labels blank on a fresh install. The installer uses partition order for slot A and slot B by default. Override individual choices with `--usr-a`, `--verity-a`, `--usr-b`, and `--verity-b`. At install time, the installer marks the selected root as type `8304` so GNOME OS can discover it at boot. This changes only the partition type. If the disk already has another partition with that type, the installer reports the conflicting device.
 

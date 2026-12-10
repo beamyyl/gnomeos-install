@@ -25,6 +25,7 @@ XBOOTLDR = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
 MIB = 1024**2
 BOOTLOADER = "EFI/gnomeos-install/systemd-bootx64.efi"
 NIGHTLY_URL = "https://os.gnome.org/download/latest/gnome_os_x86_64.iso"
+SLOT_TYPES = {USR: ("/usr", "8314"), VERITY: ("/usr verity", "8319")}
 SLOTS = {
     "usr_a": (USR, 4096, "gnomeos_usr_"),
     "verity_a": (VERITY, 275, "gnomeos_usr_v_"),
@@ -60,13 +61,21 @@ def welcome(args):
     status("INFO", "Boot mode: UEFI (x86-64, GPT)")
     status("INFO", "Prepare and mount your partitions before continuing.")
     print()
-    print("  Example mount layout:")
+    print("  Required partition layout (all on the same GPT disk):")
+    print("    Root              ext4 or Btrfs      mount at /mnt")
+    print("    EFI               FAT, type ef00     mount at /mnt/boot/efi")
+    for slot, (kind, size, _) in SLOTS.items():
+        label = slot_label(slot)
+        code = SLOT_TYPES[kind][1]
+        print(f"    {label:<18}{size:>4} MiB min, type {code}  leave unformatted and unmounted")
+    print()
+    print("  Mount commands (example):")
     print("    mount /dev/ROOT /mnt")
     print("    mkdir -p /mnt/boot/efi")
     print("    mount /dev/ESP /mnt/boot/efi")
     print()
     status("INFO", "Mount any separate filesystems under the target root.")
-    status("INFO", "Leave both /usr slots and both verity slots unformatted and unmounted.")
+    status("INFO", "Leave the four update slot labels blank for a fresh install.")
     status("WARN", "Press Ctrl+C if you still need to prepare your partitions.")
     print()
     input("  Press ENTER once your partitions are mounted...")
@@ -78,6 +87,11 @@ def welcome(args):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def slot_label(name):
+    kind = SLOTS[name][0]
+    return f"{SLOT_TYPES[kind][0]} {name[-1].upper()}"
 
 
 def run(*args, capture=True):
@@ -236,12 +250,26 @@ def source_image(iso, work):
 
 
 def find_slots(args, disk_parts, source_ids=None):
+    by_type = {
+        kind: sorted((p for p in disk_parts.values() if p["parttype"] == kind),
+                     key=lambda p: p["partn"])
+        for kind in SLOT_TYPES
+    }
+    if any(len(partitions) != 2 for partitions in by_type.values()):
+        counts = []
+        for kind, (label, code) in SLOT_TYPES.items():
+            size = next(size for slot_kind, size, _ in SLOTS.values() if slot_kind == kind)
+            counts.append(f"        {label} (type {code}, {size} MiB min each): "
+                          f"found {len(by_type[kind])}, expected 2.")
+        raise ValueError(
+            "The GNOME OS update slots need two partitions of each type on the target disk.\n"
+            + "\n".join(counts)
+            + "\n        Create or correct these GPT partitions, then leave them unformatted and unmounted."
+        )
     result = {}
     for name, (kind, size, prefix) in SLOTS.items():
         explicit = getattr(args, name)
-        options = sorted((p for p in disk_parts.values() if p["parttype"] == kind),
-                         key=lambda p: p["partn"])
-        require(len(options) == 2, "The target disk must have exactly two /usr and two /usr verity partitions.")
+        options = by_type[kind].copy()
         def is_seeded(part):
             label = part["partlabel"] or ""
             return (label.startswith(prefix) and label != prefix + "empty" and
@@ -421,9 +449,8 @@ def install(args, work):
     status("INFO", f"EFI: {esp['path']} at {esp_path}")
     if boot_path != esp_path:
         status("INFO", f"XBOOTLDR: {boot['path']} at {boot_path}")
-    slot_labels = {"usr_a": "/usr A", "verity_a": "Verity A", "usr_b": "/usr B", "verity_b": "Verity B"}
     for name, part in layout_slots.items():
-        status("INFO", f"{slot_labels[name]}: {part['path']}")
+        status("INFO", f"{slot_label(name)}: {part['path']}")
     print()
     print(fstab, end="")
     if args.plan and args.iso is None:
@@ -501,7 +528,7 @@ def install(args, work):
         run("sgdisk", *gpt, disk, capture=False)
         for name in ("usr_a", "verity_a"):
             part = slots[name]
-            status("INFO", f"Copying {slot_labels[name]} to {part['path']}.")
+            status("INFO", f"Copying {slot_label(name)} to {part['path']}.")
             run("dd", f"if={sources[part['parttype']]['path']}", f"of={part['path']}",
                 "bs=4M", "conv=fsync", "status=progress", capture=False)
         run("veritysetup", "verify", slots["usr_a"]["path"], slots["verity_a"]["path"], digest)
