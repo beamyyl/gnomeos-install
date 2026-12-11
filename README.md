@@ -1,3 +1,6 @@
+# MADE WITH AI!!!!!!!!!!!!
+(GPT-6.2 Sol)
+
 # GNOME OS installer for Arch ISO
 
 Boot the stock Arch ISO in x86-64 UEFI mode and run `./gnomeos-install`. You can create the GNOME OS partitions in unallocated space or supply your own mounts. The installer downloads [GNOME OS Nightly](https://os.gnome.org/docs/ci-outputs.html) and follows the [GNOME OS dual-boot layout](https://os.gnome.org/docs/manual-dual-boot.html).
