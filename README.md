@@ -4,7 +4,7 @@ Boot the stock Arch ISO in x86-64 UEFI mode and run `./gnomeos-install`. You can
 
 ## Install into unallocated space
 
-Choose **Create GNOME OS partitions in unallocated space** and select an existing EFI System Partition on the target disk. The installer uses the largest contiguous, MiB-aligned free range. It reserves two 4 GiB `/usr` slots and two 275 MiB verity slots, then gives the rest to a new ext4 root. The partition layout needs at least 9,766 MiB of contiguous free space, including 1 GiB for root. If the new root is too small to hold the temporary download, use `--download-dir` to stage it elsewhere. Existing partitions stay in place, and the installer reuses the selected EFI partition without formatting it. If the disk already has an XBOOTLDR partition, the installer also reuses it.
+Choose **Create GNOME OS partitions in unallocated space** and select an existing EFI System Partition on the target disk. The installer uses the largest contiguous, MiB-aligned free range. It reserves two 4 GiB `/usr` slots and two 275 MiB verity slots, then gives the rest to a new Btrfs root. The partition layout needs at least 9,766 MiB of contiguous free space, including 1 GiB for root. If the new root is too small to hold the temporary download, use `--download-dir` to stage it elsewhere. Existing partitions stay in place, and the installer reuses the selected EFI partition without formatting it. If the disk already has an XBOOTLDR partition, the installer also reuses it.
 
 To preview the automatic layout with a specific EFI device:
 
@@ -30,12 +30,14 @@ Leave the four update slot labels blank on a fresh install. The installer uses p
 
 Mount optional data filesystems such as `/home` under the target root. The installer generates `/etc/fstab` from the mounts. The ESP can be mounted inside or outside the target. For the installed system it uses `/efi`, `/boot/efi`, or `/boot`, mapping an arbitrary live ESP location to `/efi`. A mounted XBOOTLDR becomes `/boot`. Allow space for the current and next kernel on the partition that will hold them. Plain ext4 and top-level Btrfs roots are supported. Encrypted roots and Btrfs root subvolumes need their own early boot configuration.
 
+Btrfs supports the no-copy-on-write attribute used by GNOME OS Nightly's default swap file. With an ext4 root, the default swap setup may fail and cause a boot delay. A dedicated swap partition is optional.
+
 ## Run from Arch ISO
 
 If any installer dependencies are missing from your Arch ISO, install them in the live environment.
 
 ```sh
-pacman -S --needed python binutils btrfs-progs cryptsetup curl efibootmgr gptfdisk e2fsprogs
+pacman -S --needed python binutils btrfs-progs cryptsetup curl efibootmgr gptfdisk
 ```
 
 To start the manual flow after mounting your partitions:

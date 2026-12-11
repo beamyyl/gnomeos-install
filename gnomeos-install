@@ -138,7 +138,8 @@ def devices(*paths):
 
 def mounts():
     columns = "TARGET,MAJ:MIN,FSTYPE,FSROOT,VFS-OPTIONS,OPTIONS,UUID,SOURCE"
-    data = json.loads(run("findmnt", "--json", "--list", "--kernel", "--output", columns))
+    data = json.loads(run("findmnt", "--json", "--list", "--kernel", "--nofsroot",
+                          "--output", columns))
     result = {}
     for entry in data["filesystems"]:
         result.setdefault(Path(entry["target"]), []).append(entry)
@@ -150,6 +151,10 @@ def mounted_partition(path, all_mounts, by_number, kind=None):
     require(len(rows) == 1, f"{path} must be a single mountpoint.")
     row = rows[0]
     part = by_number.get(row["maj:min"])
+    if row["fstype"] == "btrfs" and (row["source"] or "").startswith("/dev/"):
+        # Btrfs mounts can have a virtual device number in mountinfo.
+        source = Path(row["source"]).resolve()
+        part = next((entry for entry in by_number.values() if Path(entry["path"]) == source), None)
     require(part and part["type"] == "part", f"{path} must be mounted from a disk partition.")
     if kind is not None:
         require(part["parttype"] == kind, f"{path} has the wrong GPT partition type.")
@@ -286,8 +291,8 @@ def mount_for_install(part, path, fstype, cleanup):
     return path
 
 
-def mount_automatic_layout(args, root, esp, xboot, work, cleanup):
-    args.target = mount_for_install(root, work / "root", "ext4", cleanup)
+def mount_automatic_layout(args, root, root_fstype, esp, xboot, work, cleanup):
+    args.target = mount_for_install(root, work / "root", root_fstype, cleanup)
     if args.esp is None:
         args.esp = mount_for_install(esp, work / "esp", "vfat", cleanup)
     if xboot and args.xbootldr is None:
@@ -295,7 +300,7 @@ def mount_automatic_layout(args, root, esp, xboot, work, cleanup):
 
 
 def automatic_install(args, work, cleanup):
-    for tool in ("sfdisk", "partx", "mkfs.ext4", "blkid"):
+    for tool in ("sfdisk", "partx", "blkid"):
         require(shutil.which(tool), f"Missing required command: {tool}")
     block_devices = devices()
     esp = choose_efi(args, block_devices)
@@ -331,8 +336,9 @@ def automatic_install(args, work, cleanup):
         sum(part["parttype"] == kind for part in disk_parts.values()) == 2 for kind in SLOT_TYPES
     ):
         root = roots[0]
-        require(run("blkid", "-p", "-s", "TYPE", "-o", "value", root["path"]).strip() == "ext4",
-                "The existing root is not ext4. Select it with the manual layout.")
+        root_fstype = run("blkid", "-p", "-s", "TYPE", "-o", "value", root["path"]).strip()
+        require(root_fstype in ("ext4", "btrfs"),
+                "The existing root must use ext4 or Btrfs. Select it with the manual layout.")
         slots = find_slots(args, disk_parts)
         section("EXISTING GNOME OS LAYOUT")
         status("INFO", f"Reuse root: {root['path']}")
@@ -341,10 +347,13 @@ def automatic_install(args, work, cleanup):
             status("INFO", f"Reuse {slot_label(name)}: {part['path']}")
         if args.plan or not confirm_word("REUSE", "Type REUSE to continue with these partitions."):
             return False
-        mount_automatic_layout(args, root, esp, xboot, work, cleanup)
+        mount_automatic_layout(args, root, root_fstype, esp, xboot, work, cleanup)
         return True
 
     layout = automatic_layout(table)
+    if not args.plan:
+        require(shutil.which("mkfs.btrfs") and shutil.which("btrfs"),
+                "Install btrfs-progs in the live environment to create the Btrfs root.")
     gpt = []
     section("UNALLOCATED SPACE LAYOUT")
     status("INFO", f"Target disk: {disk}")
@@ -355,7 +364,7 @@ def automatic_install(args, work, cleanup):
         end = start + sectors - 1
         gpt.extend((f"--new={number}:{start}:{end}", f"--typecode={number}:{kind}",
                     f"--partition-guid={number}:{partition_uuid}"))
-        label = "Root (ext4)" if name == "root" else slot_label(name)
+        label = "Root (Btrfs)" if name == "root" else slot_label(name)
         print(f"  New partition {number}: {label}, {sectors * table['sectorsize'] // MIB} MiB "
               f"(sectors {start}–{end})")
     run("sgdisk", "--pretend", *gpt, disk)
@@ -391,9 +400,9 @@ def automatic_install(args, work, cleanup):
         if name != "root":
             run("wipefs", "--all", node)
     root_node = new_parts[layout[0][-1]]["node"]
-    status("INFO", f"Formatting the new root partition {root_node} as ext4.")
-    run("mkfs.ext4", "-F", root_node, capture=False)
-    mount_automatic_layout(args, new_devices[root_node], esp, xboot, work, cleanup)
+    status("INFO", f"Formatting the new root partition {root_node} as Btrfs.")
+    run("mkfs.btrfs", "--force", root_node, capture=False)
+    mount_automatic_layout(args, new_devices[root_node], "btrfs", esp, xboot, work, cleanup)
     return True
 
 
